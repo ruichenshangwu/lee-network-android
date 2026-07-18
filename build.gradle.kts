@@ -3,6 +3,7 @@
 import com.android.build.gradle.AppExtension
 import com.android.build.gradle.BaseExtension
 import java.net.URL
+import java.security.KeyStore
 import java.util.*
 
 buildscript {
@@ -143,18 +144,99 @@ subprojects {
             }
         }
 
-        signingConfigs {
-            val keystore = rootProject.file("signing.properties")
-            if (keystore.exists()) {
-                create("release") {
-                    val prop = Properties().apply {
-                        keystore.inputStream().use(this::load)
-                    }
+        val signingPropertiesFile = rootProject.file("signing.properties")
+        val releaseSigningProperties = Properties().apply {
+            if (isApp && signingPropertiesFile.isFile) {
+                signingPropertiesFile.inputStream().use(this::load)
+            }
+        }
+        val requiredSigningProperties = listOf(
+            "keystore.path",
+            "keystore.password",
+            "key.alias",
+            "key.password",
+        )
 
-                    storeFile = rootProject.file("release.keystore")
-                    storePassword = prop.getProperty("keystore.password")!!
-                    keyAlias = prop.getProperty("key.alias")!!
-                    keyPassword = prop.getProperty("key.password")!!
+        fun releaseSigningStructureError(): String? {
+            if (!signingPropertiesFile.isFile) {
+                return "Release signing configuration error: signing.properties is missing."
+            }
+
+            val missingProperties = requiredSigningProperties.filter {
+                releaseSigningProperties.getProperty(it).isNullOrBlank()
+            }
+            if (missingProperties.isNotEmpty()) {
+                return "Release signing configuration error: missing required field(s): ${missingProperties.joinToString()}."
+            }
+
+            val keystoreFile = rootProject.file(releaseSigningProperties.getProperty("keystore.path"))
+            if (!keystoreFile.isFile) {
+                return "Release signing configuration error: keystore.path does not point to an existing file."
+            }
+
+            return null
+        }
+
+        fun releaseSigningContentError(): String? {
+            releaseSigningStructureError()?.let { return it }
+
+            val keystoreFile = rootProject.file(releaseSigningProperties.getProperty("keystore.path"))
+            val storePassword = releaseSigningProperties.getProperty("keystore.password").toCharArray()
+            val keyAlias = releaseSigningProperties.getProperty("key.alias")
+            val keyPassword = releaseSigningProperties.getProperty("key.password").toCharArray()
+            val keyStoreTypes = linkedSetOf(KeyStore.getDefaultType(), "JKS", "PKCS12")
+            var loadedKeyStore: KeyStore? = null
+
+            for (keyStoreType in keyStoreTypes) {
+                try {
+                    loadedKeyStore = KeyStore.getInstance(keyStoreType).apply {
+                        keystoreFile.inputStream().use { load(it, storePassword) }
+                    }
+                    break
+                } catch (_: Exception) {
+                    // Try the next supported keystore type without exposing credentials.
+                }
+            }
+
+            val keyStore = loadedKeyStore
+                ?: return "Release signing configuration error: keystore file is invalid or keystore.password is incorrect."
+            if (!keyStore.containsAlias(keyAlias)) {
+                return "Release signing configuration error: key.alias does not exist in the keystore."
+            }
+            if (!keyStore.isKeyEntry(keyAlias)) {
+                return "Release signing configuration error: key.alias is not a private key entry."
+            }
+
+            return try {
+                if (keyStore.getKey(keyAlias, keyPassword) == null) {
+                    "Release signing configuration error: key.alias does not resolve to a private key."
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                "Release signing configuration error: key.password is incorrect or the private key is invalid."
+            }
+        }
+
+        signingConfigs {
+            if (isApp && releaseSigningStructureError() == null) {
+                create("release") {
+                    storeFile = rootProject.file(releaseSigningProperties.getProperty("keystore.path"))
+                    storePassword = releaseSigningProperties.getProperty("keystore.password")
+                    keyAlias = releaseSigningProperties.getProperty("key.alias")
+                    keyPassword = releaseSigningProperties.getProperty("key.password")
+                }
+            }
+        }
+
+        if (isApp) {
+            val appProject = project
+            gradle.taskGraph.whenReady {
+                val releaseBuildRequested = allTasks.any {
+                    it.project == appProject && it.name.contains("Release", ignoreCase = true)
+                }
+                if (releaseBuildRequested) {
+                    releaseSigningContentError()?.let { throw GradleException(it) }
                 }
             }
         }
@@ -163,7 +245,9 @@ subprojects {
             named("release") {
                 isMinifyEnabled = isApp
                 isShrinkResources = isApp
-                signingConfig = signingConfigs.findByName("release") ?: signingConfigs["debug"]
+                if (isApp) {
+                    signingConfig = signingConfigs.findByName("release")
+                }
                 proguardFiles(
                     getDefaultProguardFile("proguard-android-optimize.txt"),
                     "proguard-rules.pro"
